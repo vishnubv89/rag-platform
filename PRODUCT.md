@@ -60,10 +60,10 @@ The **RAG Platform** is a production-grade, multi-tenant AI chatbot backed by **
 | **Persistent org scope** | Admin panel org selection stored in a signed httponly cookie — survives page navigations and redirects |
 | **Observability** | Langfuse v3 tracing for every LangGraph node, LLM call, and retrieval step with user/session/org attribution |
 | **Rate limiting** | Per-IP rate limiting on all chat and ingest endpoints via `slowapi` |
-| **Action routing** | Natural-language action commands ("create a P2 incident", "resolve INC0010001", "post to #ops-alerts") are detected by regex in `intent_node` and routed to `action_node`, which calls live APIs directly — bypassing RAG retrieval entirely |
+| **Action routing** | Action requests ("create a P2 incident", "resolve INC0010001", "post to #ops-alerts") are detected by regex in `intent_node`. `action_node` shows the exact action, destination and parameters, and calls the external API only after the user replies `confirm <code>`. Role-checked and audit-logged; questions are answered, not acted on |
 | **ServiceNow actions** | Create incidents (P1–P4), resolve/close incidents by number or conversational reference, create change requests — all via ServiceNow Table API |
 | **Jira actions** | Create issues with project/priority extraction, triage/transition existing issues by key |
-| **Notification dispatch** | Post rich messages to Slack channels (via `slack-sdk`) or Microsoft Teams (via webhook) from a chat prompt |
+| **Notification dispatch** | Post rich messages to Slack channels (via `slack-sdk`) or Microsoft Teams (via a Microsoft-hosted https webhook) from a chat prompt |
 | **ABAC** | Attribute-Based Access Control on document retrieval: `document_labels` tags docs with sensitivity attributes; `user_attributes` carries clearance values; hybrid search enforces the match at query time with no post-filter overhead |
 | **DLP pre-ingestion** | Data Loss Prevention scan before chunking: regex rules block API keys, SSNs, credit card numbers, passwords; optional Nightfall API integration for richer classification |
 | **Connector support** | ServiceNow, SharePoint, Confluence, Google Drive, Zendesk, Jira, Slack, Teams, Workday, Azure AD / Entra ID, and Okta connectors for automated knowledge sync and identity sync |
@@ -410,10 +410,22 @@ START
 Uses the last 6 prior messages (3 exchanges) to rewrite ambiguous follow-ups into a fully standalone question via a lightweight LLM call. First turn: no-op, passes query through unchanged. Output becomes `state["query"]` — all downstream nodes use this field.
 
 **`intent_node`**
-Regex-based classification — no LLM call. Classifies the contextualized `state["query"]` into four routes: retrieve (default), chitchat (greetings, thanks), kb-overview (summarise/list document topics), or **action** (natural-language commands matched against `_ACTION_PATTERNS` — patterns for `servicenow_create_incident`, `servicenow_resolve_incident`, `servicenow_create_change`, `jira_create_issue`, `jira_triage_issue`, `slack_send_message`, `teams_send_message`).
+Regex-based classification — no LLM call. Classifies the contextualized `state["query"]` (actions: only the message as typed) into four routes: retrieve (default), chitchat (greetings, thanks), kb-overview (summarise/list document topics), or **action** (requests whose clause starts with a pattern in `_ACTION_PATTERNS` — patterns for `servicenow_create_incident`, `servicenow_resolve_incident`, `servicenow_create_change`, `jira_create_issue`, `jira_triage_issue`, `slack_send_message`, `teams_send_message`). A message that is exactly `confirm <code>` also routes to `action_node`.
 
 **`action_node`**
-Fires when `action_intent` is set. Uses a lightweight LLM call to extract structured parameters from the raw query (e.g. incident number, priority, channel name). Dispatches to the registered action handler via `agent/actions/registry.py`. Handlers call live external APIs (ServiceNow Table API, Jira REST, Slack SDK, Teams webhook). Returns the action result as a friendly natural-language response. No vector search is performed — retrieval is bypassed entirely.
+Fires when `action_intent` or a confirmation code is set. Nothing external is changed until the user confirms.
+
+1. **Propose** — checks authorisation, extracts parameters with a lightweight LLM call, validates them and fills defaults, stores them in `pending_actions` (single use, 10 minutes, bound to the user and org) and replies with the exact action, destination, parameters and code.
+2. **Confirm** — on `confirm <code>`, re-checks authorisation, parameters and destination, writes the audit entry (no entry, no execution), then runs the handler (ServiceNow Table API, Jira REST, Slack, Teams webhook). Replies are fixed text, not LLM output.
+
+| Who | Allowed actions |
+|---|---|
+| `admin`, `superadmin` | all |
+| `member` | create ServiceNow incident, create Jira issue |
+| widget (embed token) | none, unless the org's `app_config` has `feature_widget_actions=true`; then the two create actions |
+| any other role | none |
+
+Non-superadmins can act only for the org assigned to their account. `feature_actions=false` disables all of this. Proposals, denials, rejections, confirmations and outcomes are written to `audit_logs`; webhook URL paths are redacted there.
 
 **`kb_overview_node`**
 Fires when `kb_overview=True`. Fetches all document titles from the DB for the org, calls the LLM to generate a grouped topic overview, and streams the result. No vector search needed.

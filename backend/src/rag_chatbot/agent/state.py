@@ -48,6 +48,12 @@ class AgentState(TypedDict):
     # Detected action intent (e.g. "servicenow_create_incident") — None = no action
     action_intent: str | None
 
+    # Code from a "confirm <code>" message — run that pending action
+    action_confirm_code: str | None
+
+    # Who is asking (see actions/policy.actor_from_user) — drives action authz
+    actor: dict | None
+
     # Extracted action parameters from the query (filled by intent_node)
     action_params: dict
 

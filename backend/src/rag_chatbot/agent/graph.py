@@ -16,6 +16,8 @@ from rag_chatbot.config import settings
 
 
 def _route_after_intent(state: AgentState) -> str:
+    if state.get("action_confirm_code"):
+        return "action"
     if state.get("kb_overview"):
         return "kb_overview"
     if state.get("action_intent"):

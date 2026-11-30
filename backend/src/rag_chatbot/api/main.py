@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from rag_chatbot.config import settings
 from rag_chatbot.db.connection import run_schema, close_pool, get_pool
 from rag_chatbot.agent.graph import rag_graph
+from rag_chatbot.agent.actions.policy import actor_from_user
 from rag_chatbot.ingestion.pipeline import ingest_file, ingest_text
 from rag_chatbot.api.admin_router import router as admin_router
 from rag_chatbot.api.zitadel_enrich import router as enrich_router
@@ -163,6 +164,8 @@ async def chat(req: ChatRequest, request: Request):
         "org_id": None,
         "user_zitadel_token": extract_zitadel_token(request),
         "action_intent": None,
+        "action_confirm_code": None,
+        "actor": actor_from_user(user, request.client.host if request.client else None),
         "action_params": {},
         "action_result": None,
         "prompt_tokens": 0,
@@ -288,6 +291,8 @@ async def chat_stream(req: ChatRequest, request: Request):
         "org_id": org_id,
         "user_zitadel_token": extract_zitadel_token(request),
         "action_intent": None,
+        "action_confirm_code": None,
+        "actor": actor_from_user(user, request.client.host if request.client else None),
         "action_params": {},
         "action_result": None,
         "prompt_tokens": 0,

@@ -12,8 +12,8 @@ async def log_action(
     resource: str,
     resource_id: str | int | None = None,
     detail: dict | None = None,
+    ip: str | None = None,
 ) -> None:
-    ip = None
     if request is not None:
         ip = request.client.host if request.client else None
 

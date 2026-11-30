@@ -82,6 +82,7 @@ async def require_user(request: Request) -> dict:
        users table; their profile comes from the token claims.
 
     The returned dict always contains: id, email, name, role, org_id, is_active.
+    Embed-token users additionally carry is_embed and embed_key_id.
     """
     # --- 0. Widget embed token (X-Embed-Token header) ---
     embed_token = request.headers.get("X-Embed-Token", "")
@@ -106,6 +107,8 @@ async def require_user(request: Request) -> dict:
                     "role": "user",
                     "org_id": row["org_id"],
                     "is_active": True,
+                    "is_embed": True,
+                    "embed_key_id": f"chatbot:{row['id']}",
                     "system_instruction": row["system_instruction"] or "",
                 }
             # Fall back to legacy api_keys embed
@@ -125,6 +128,8 @@ async def require_user(request: Request) -> dict:
             "role": "user",
             "org_id": row["org_id"],
             "is_active": True,
+            "is_embed": True,
+            "embed_key_id": f"apikey:{row['id']}",
             "system_instruction": "",
         }
 

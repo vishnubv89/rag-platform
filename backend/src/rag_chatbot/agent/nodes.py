@@ -52,8 +52,9 @@ async def contextualize_node(state: AgentState) -> dict:
     messages = state["messages"]
     current_query = messages[-1]["content"].strip()
 
-    # First message — nothing to contextualize against
-    if len(messages) <= 1:
+    # First message — nothing to contextualize against.
+    # Action confirmations are matched literally, so never rewrite them.
+    if len(messages) <= 1 or _CONFIRM_RE.match(current_query):
         return {"query": current_query}
 
     # Build history from the last 6 prior messages (up to 3 exchanges)
@@ -131,6 +132,42 @@ _ACTION_PATTERNS: list[tuple[str, re.Pattern]] = [
 ]
 
 
+# The only message that runs a proposed action.
+_CONFIRM_RE = re.compile(r"^\s*confirm\s+([0-9a-f]{8})\s*[.!]?\s*$", re.IGNORECASE)
+
+_GREETING = r"(?:(?:hi|hey|hello|ok|okay|yes|so|also|and|then|now|thanks)\b[\s,!]*)*"
+_POLITE = r"(?:(?:please|pls|kindly)\b[\s,]*|(?:can|could|would|will)\s+you\s+(?:also\s+)?)"
+_WISH = (
+    r"(?:(?:i\s+(?:need|want)|i(?:'d|\s+would)\s+like)\s+(?:you\s+)?to\s+|"
+    r"let'?s\s+|go\s+ahead\s+and\s+)"
+)
+_REQUEST_PREFIX_RE = re.compile(
+    rf"^\W*{_GREETING}(?P<polite>{_POLITE}*){_WISH}?(?:(?:please|just)\s+)?",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.!?;])\s+|\n+|,\s+(?=(?:please|pls|kindly|can\s+you|could\s+you)\b)",
+    re.IGNORECASE,
+)
+
+
+def _detect_action(message: str) -> str | None:
+    """
+    Match only requests — a clause that *starts* with the action verb, optionally
+    after a polite lead-in.  Questions and mentions ("how do I raise a ticket?",
+    "the guide says to open a case") are not requests.
+    """
+    for clause in _CLAUSE_SPLIT_RE.split(message):
+        prefix = _REQUEST_PREFIX_RE.match(clause)
+        rest = clause[prefix.end():] if prefix else clause
+        if clause.rstrip().endswith("?") and not (prefix and prefix.group("polite")):
+            continue
+        for action_name, pattern in _ACTION_PATTERNS:
+            if pattern.match(rest):
+                return action_name
+    return None
+
+
 async def intent_node(state: AgentState) -> dict:
     # Use the (possibly contextualized) query set by contextualize_node
     query = state["query"].strip()
@@ -139,21 +176,27 @@ async def intent_node(state: AgentState) -> dict:
 
     cfg = state.get("llm_config", {})
     action_intent = None
+    confirm_code = None
     if cfg.get("feature_actions") != "false":
-        for action_name, pattern in _ACTION_PATTERNS:
-            if pattern.search(query):
-                action_intent = action_name
-                break
+        # Actions are decided from what the user actually typed, never from the
+        # LLM-rewritten query.
+        typed = state["messages"][-1]["content"]
+        confirmation = _CONFIRM_RE.match(typed)
+        if confirmation:
+            confirm_code = confirmation.group(1).lower()
+        else:
+            action_intent = _detect_action(typed)
 
-    skip = is_chitchat or is_overview or (action_intent is not None)
+    skip = is_chitchat or is_overview or bool(action_intent or confirm_code)
     _log.info(
-        "intent_node | query=%r chitchat=%s overview=%s action=%s",
-        query[:80], is_chitchat, is_overview, action_intent,
+        "intent_node | query=%r chitchat=%s overview=%s action=%s confirm=%s",
+        query[:80], is_chitchat, is_overview, action_intent, confirm_code is not None,
     )
     return {
         "skip_retrieval": skip,
         "kb_overview": is_overview,
         "action_intent": action_intent,
+        "action_confirm_code": confirm_code,
         "action_params": {},
     }
 
@@ -569,71 +612,65 @@ async def clarify_node(state: AgentState, config: RunnableConfig) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Action node — execute detected action intents (tickets, notifications, etc.)
+# Action node — propose detected actions; run them only once confirmed
 # ---------------------------------------------------------------------------
 
-async def action_node(state: AgentState, config: RunnableConfig) -> dict:
-    """
-    Execute the detected action (create ticket, send notification, etc.).
-    Uses LLM to extract structured params from the query, then dispatches.
-    """
-    import json as _json
-    from rag_chatbot.agent.actions import servicenow_actions, jira_actions, notify  # noqa: F401 trigger registration
-    _log.info("action_node | intent=%s org_id=%s", state.get("action_intent"), state.get("org_id"))
-    from rag_chatbot.agent.actions.registry import dispatch as _dispatch_action
+_EXTRACT_SYSTEM = (
+    "Extract action parameters from the user query as a JSON object. "
+    "For incident creation: {short_description, description, urgency (1/2/3), category}. "
+    "For incident resolve/close: {incident_number (e.g. INC0010001), resolution_notes}. "
+    "For change requests: {short_description, description, type (normal/standard/emergency)}. "
+    "For Jira: {summary, description, project_key, issue_type, priority}. "
+    "For Jira triage: {issue_key, transition_name, comment}. "
+    "For notifications: {channel, text} or {webhook_url, text, title}. "
+    "Return ONLY valid JSON, no explanation."
+)
 
-    action_intent = state.get("action_intent")
-    action_params = state.get("action_params") or {}
-    query = state["query"]
-    cfg = state.get("llm_config", {})
 
-    # Use LLM to extract structured params from the query
-    extract_system = (
-        "Extract action parameters from the user query as a JSON object. "
-        "For incident creation: {short_description, description, urgency (1/2/3), category}. "
-        "For incident resolve/close: {incident_number (e.g. INC0010001), resolution_notes}. "
-        "For Jira: {summary, description, project_key, issue_type, priority}. "
-        "For Jira triage: {issue_key, transition_name, comment}. "
-        "For notifications: {channel, text} or {webhook_url, text, title}. "
-        "Return ONLY valid JSON, no explanation."
-    )
+async def _extract_params(query: str, cfg: dict) -> dict:
     loop = asyncio.get_running_loop()
     try:
         raw = await loop.run_in_executor(
-            None, lambda: _generate(f"Query: {query}", extract_system, cfg)
+            None, lambda: _generate(f"Query: {query}", _EXTRACT_SYSTEM, cfg)
         )
-        start = raw.index("{")
-        end = raw.rindex("}") + 1
-        extracted = _json.loads(raw[start:end])
-        action_params = {**action_params, **extracted}
+        return json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
     except Exception:
-        pass  # use whatever params we have
+        return {}  # validation will ask for anything that is required
 
-    result = await _dispatch_action(action_intent or "", action_params, state)
 
-    # Format the response
-    if result.success:
-        action_summary = result.message
-        if result.data.get("link"):
-            action_summary += f"\n\nLink: {result.data['link']}"
+async def action_node(state: AgentState, config: RunnableConfig) -> dict:
+    """
+    Either describe a detected action and ask for confirmation, or run the action
+    the user has just confirmed.  Replies are fixed text, not LLM output, so what
+    the user reads is exactly what will happen.
+    """
+    from rag_chatbot.agent.actions import flow
+
+    action_intent = state.get("action_intent")
+    confirm_code = state.get("action_confirm_code")
+    _log.info("action_node | intent=%s org_id=%s", action_intent, state.get("org_id"))
+
+    result = None
+    if confirm_code:
+        answer, result = await flow.confirm(confirm_code, state)
     else:
-        action_summary = f"I wasn't able to complete that action: {result.message}"
+        answer = await flow.check_allowed(action_intent, state)
+        if answer is None:
+            params = await _extract_params(state["query"], state.get("llm_config", {}))
+            answer = await flow.propose(
+                action_intent, {**(state.get("action_params") or {}), **params}, state
+            )
 
-    answer, pt, ct = await _stream_llm(
-        f"The following action was performed on behalf of the user:\n{action_summary}\n\n"
-        "Relay this result to the user in a friendly, concise way. Include the link if present.",
-        "You are a helpful assistant relaying action results to the user.",
-        cfg,
-        config,
-    )
+    await adispatch_custom_event("stream_token", {"token": answer}, config=config)
 
     return {
         "answer": answer,
-        "action_result": {"success": result.success, "message": result.message, "data": result.data},
+        "action_result": (
+            {"success": result.success, "message": result.message, "data": result.data}
+            if result else None
+        ),
         "source_chunk_ids": [],
         "sources": [],
         "messages": [{"role": "assistant", "content": answer}],
-        "prompt_tokens": pt,
-        "completion_tokens": ct,
         "answer_type": "action",
     }

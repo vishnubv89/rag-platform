@@ -6,7 +6,14 @@ Reads connector config from the org's Jira connector in the DB.
 import httpx
 
 from rag_chatbot.db.connection import get_pool
-from rag_chatbot.agent.actions.registry import ActionResult, register_action
+from rag_chatbot.agent.actions.registry import (
+    ActionError,
+    ActionResult,
+    register_action,
+    text_param,
+)
+
+_ISSUE_KEY = r"[A-Z][A-Z0-9_]*-\d+"
 
 
 async def _get_jira_config(org_id: int | None) -> dict | None:
@@ -25,7 +32,39 @@ async def _get_jira_config(org_id: int | None) -> dict | None:
     return cfg if isinstance(cfg, dict) else _json.loads(cfg)
 
 
-@register_action("jira_create_issue")
+async def _require_config(state) -> dict:
+    cfg = await _get_jira_config(state.get("org_id"))
+    if not cfg:
+        raise ActionError("No Jira connector configured for this org.")
+    return cfg
+
+
+async def _prepare_create(params: dict, state) -> tuple[dict, str]:
+    cfg = await _require_config(state)
+    return {
+        "project_key": text_param(
+            params, "project_key", cfg.get("project_key", ""), required=True,
+            pattern=r"[A-Za-z][A-Za-z0-9_]*"),
+        "summary": text_param(params, "summary", "Issue created via RAG agent", max_len=255),
+        "description": text_param(params, "description"),
+        "issue_type": text_param(params, "issue_type", "Task", max_len=40),
+        "priority": text_param(params, "priority", "Medium", max_len=40),
+    }, cfg["base_url"].rstrip("/")
+
+
+async def _prepare_triage(params: dict, state) -> tuple[dict, str]:
+    cfg = await _require_config(state)
+    key = text_param(
+        {"issue_key": str(params.get("issue_key") or "").upper()}, "issue_key",
+        required=True, pattern=_ISSUE_KEY)
+    return {
+        "issue_key": key,
+        "transition_name": text_param(params, "transition_name", "In Progress", max_len=60),
+        "comment": text_param(params, "comment"),
+    }, cfg["base_url"].rstrip("/")
+
+
+@register_action("jira_create_issue", label="Create a Jira issue", prepare=_prepare_create)
 async def create_issue(params: dict, state) -> ActionResult:
     """
     Create a Jira issue.
@@ -76,7 +115,9 @@ async def create_issue(params: dict, state) -> ActionResult:
         return ActionResult(success=False, message=f"Failed to create Jira issue: {e}")
 
 
-@register_action("jira_triage_issue")
+@register_action(
+    "jira_triage_issue", label="Transition / comment on a Jira issue", prepare=_prepare_triage
+)
 async def triage_issue(params: dict, state) -> ActionResult:
     """
     Triage an existing Jira issue — transition it + add a comment.
@@ -98,27 +139,29 @@ async def triage_issue(params: dict, state) -> ActionResult:
 
         # Get available transitions
         tr_resp = await client.get(f"{base}/rest/api/3/issue/{issue_key}/transitions", auth=auth, headers=headers)
-        if tr_resp.status_code == 200:
-            target_name = params.get("transition_name", "In Progress")
-            transitions = tr_resp.json().get("transitions", [])
-            match = next((t for t in transitions if t["name"].lower() == target_name.lower()), None)
-            if match:
-                await client.post(
-                    f"{base}/rest/api/3/issue/{issue_key}/transitions",
-                    auth=auth, headers=headers,
-                    json={"transition": {"id": match["id"]}},
-                )
-                results.append(f"Transitioned to '{match['name']}'")
+        tr_resp.raise_for_status()
+        target_name = params.get("transition_name", "In Progress")
+        transitions = tr_resp.json().get("transitions", [])
+        match = next((t for t in transitions if t["name"].lower() == target_name.lower()), None)
+        if match:
+            r = await client.post(
+                f"{base}/rest/api/3/issue/{issue_key}/transitions",
+                auth=auth, headers=headers,
+                json={"transition": {"id": match["id"]}},
+            )
+            r.raise_for_status()
+            results.append(f"Transitioned to '{match['name']}'")
 
         # Add comment if provided
         if params.get("comment"):
-            await client.post(
+            r = await client.post(
                 f"{base}/rest/api/3/issue/{issue_key}/comment",
                 auth=auth, headers=headers,
                 json={"body": {"type": "doc", "version": 1, "content": [
                     {"type": "paragraph", "content": [{"type": "text", "text": params["comment"]}]}
                 ]}},
             )
+            r.raise_for_status()
             results.append("Comment added")
 
     msg = f"Issue {issue_key} triaged: {'; '.join(results) if results else 'no changes made'}."
