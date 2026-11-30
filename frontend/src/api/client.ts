@@ -68,10 +68,16 @@ export async function* sendChatStream(
   }
 }
 
-export async function ingestFile(file: File): Promise<IngestResponse> {
+export async function ingestFile(file: File, orgId: number | null): Promise<IngestResponse> {
   const form = new FormData();
   form.append("file", file);
-  const res = await fetch(`${BASE}/ingest/file`, { method: "POST", body: form });
+  const query = orgId ? `?org_id=${orgId}` : "";
+  const res = await fetch(`${BASE}/ingest/file${query}`, {
+    method: "POST",
+    headers: authHeaders(),
+    credentials: "include",
+    body: form,
+  });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }

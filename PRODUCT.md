@@ -907,10 +907,12 @@ data: {"type": "done", "sources": [...], "loop_count": 1, "session_id": "...", "
 
 ### Ingest endpoints
 
+Require a user Bearer token (widget embed tokens are rejected). Documents go into the caller's organisation; only superadmins may pass another `org_id`.
+
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/ingest/text` | `{title, text, source?}` → `{doc_id, title, chunks}` |
-| `POST` | `/ingest/file` | `multipart/form-data` with `file` field |
+| `POST` | `/ingest/text` | `{title, text, source?, org_id?}` → `{doc_id, title, chunks}` |
+| `POST` | `/ingest/file` | `multipart/form-data` with `file` field; optional `?org_id=` |
 
 ### Admin endpoints (`X-Admin-Key` required)
 

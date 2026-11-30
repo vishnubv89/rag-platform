@@ -530,7 +530,7 @@ The following integration patterns are possible using the existing REST API with
 | Integration | Mechanism | Entry Point |
 | --- | --- | --- |
 | **Custom chat frontend** | `POST /chat/stream` (SSE) + JWT auth | `api/main.py` |
-| **CI/CD doc ingestion** | `POST /ingest/text` or `POST /ingest/file` with API key | `api/main.py` |
+| **CI/CD doc ingestion** | `POST /admin/docs/ingest/text` or `POST /admin/docs/ingest/file` with `X-Admin-Key` | `api/admin_router.py` |
 | **Analytics export** | `GET /admin/analytics/logs` with admin key | `api/admin_router.py` |
 | **Custom connector** | Implement the connector interface in `connectors/`; register in `connectors` table | `connectors/sync_engine.py` |
 | **Slack / Teams bot** | POST to `/chat` from a bot handler; stream responses via webhook | `api/main.py` |

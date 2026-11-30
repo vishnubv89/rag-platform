@@ -16,7 +16,7 @@ if not _rag_log.handlers:
     _h.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
     _rag_log.addHandler(_h)
 
-from fastapi import FastAPI, Header, HTTPException, Request, UploadFile, File
+from fastapi import FastAPI, Header, HTTPException, Query, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from slowapi.errors import RateLimitExceeded
@@ -30,7 +30,7 @@ from rag_chatbot.agent.graph import rag_graph
 from rag_chatbot.ingestion.pipeline import ingest_file, ingest_text
 from rag_chatbot.api.admin_router import router as admin_router
 from rag_chatbot.api.zitadel_enrich import router as enrich_router
-from rag_chatbot.api.deps import require_user, extract_zitadel_token
+from rag_chatbot.api.deps import assert_org_access, require_user, extract_zitadel_token
 from rag_chatbot.auth.router import router as auth_router
 from rag_chatbot.connectors.sync_engine import start_scheduler, stop_scheduler
 from rag_chatbot.retrieval.vector_store import hybrid_search
@@ -44,6 +44,34 @@ def _is_valid_uuid(value: str) -> bool:
         return True
     except (ValueError, AttributeError):
         return False
+
+
+async def _effective_org_id(conn, user: dict, requested: int | None) -> int | None:
+    """
+    The org a request runs against.  Only superadmins may choose it; everyone
+    else gets their own org, or the default org if they have none.
+    """
+    is_superadmin = user.get("role") == "superadmin"
+    org_id = (
+        (requested if is_superadmin else None)
+        or user.get("org_id")
+        or await conn.fetchval("SELECT id FROM organizations WHERE slug='default'")
+    )
+    # A missing org means "no tenant filter" downstream, so fail closed.
+    if org_id is None and not is_superadmin:
+        raise HTTPException(status_code=403, detail="No organisation available for this user")
+    return org_id
+
+
+async def _authorize_ingest(request: Request, requested: int | None) -> int | None:
+    """Authenticate an ingestion request and return the org to store the document in."""
+    user = await require_user(request)
+    if user.get("id") is None:  # widget embed tokens are public, so read-only
+        raise HTTPException(status_code=403, detail="Widget tokens cannot ingest documents")
+    assert_org_access(user, requested or user.get("org_id"))
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        return await _effective_org_id(conn, user, requested)
 
 
 @asynccontextmanager
@@ -126,6 +154,7 @@ class IngestTextRequest(BaseModel):
     title: str
     text: str
     source: str = ""
+    org_id: int | None = None
 
 
 class IngestResponse(BaseModel):
@@ -171,14 +200,9 @@ async def chat(req: ChatRequest, request: Request):
         "local_user_id": None,
         "system_instruction": user.get("system_instruction", ""),
     }
-    # Resolve org_id: user's own org > explicit request field > default org
     pool = await get_pool()
     async with pool.acquire() as conn:
-        org_id = (
-            user.get("org_id")  # SSO/local user's assigned org (primary)
-            or req.org_id  # explicit override in request (superadmin)
-            or await conn.fetchval("SELECT id FROM organizations WHERE slug='default'")
-        )
+        org_id = await _effective_org_id(conn, user, req.org_id)
         rows = (
             await conn.fetch("SELECT key, value FROM app_config WHERE org_id=$1", org_id)
             if org_id
@@ -261,11 +285,7 @@ async def chat_stream(req: ChatRequest, request: Request):
 
     pool = await get_pool()
     async with pool.acquire() as conn:
-        org_id = (
-            user.get("org_id")  # SSO/local user's assigned org (primary)
-            or req.org_id  # explicit override (superadmin)
-            or await conn.fetchval("SELECT id FROM organizations WHERE slug='default'")
-        )
+        org_id = await _effective_org_id(conn, user, req.org_id)
         rows = (
             await conn.fetch("SELECT key, value FROM app_config WHERE org_id=$1", org_id)
             if org_id
@@ -384,15 +404,21 @@ class FeedbackRequest(BaseModel):
 @app.post("/chat/{log_id}/feedback", status_code=204)
 @limiter.limit("60/minute")
 async def submit_feedback(log_id: int, req: FeedbackRequest, request: Request):
-    await require_user(request)
+    user = await require_user(request)
     if req.value not in (1, -1):
         raise HTTPException(status_code=422, detail="value must be 1 or -1")
     pool = await get_pool()
     async with pool.acquire() as conn:
+        # Users may rate only their own replies.  Someone else's log is
+        # reported as missing so that ids cannot be probed.
+        user_id = user.get("id")
         updated = await conn.fetchval(
-            "UPDATE chat_logs SET feedback=$1 WHERE id=$2 RETURNING id",
+            "UPDATE chat_logs SET feedback=$1 WHERE id=$2 AND ($3::boolean OR user_id=$4) "
+            "RETURNING id",
             req.value,
             log_id,
+            user.get("role") == "superadmin",
+            user_id if isinstance(user_id, int) else None,
         )
     if updated is None:
         raise HTTPException(status_code=404, detail="Log not found")
@@ -411,12 +437,10 @@ _SUGGEST_SYSTEM = (
 @app.post("/suggest", response_model=SuggestResponse)
 @limiter.limit("30/minute")
 async def suggest(req: SuggestRequest, request: Request):
-    await require_user(request)
+    user = await require_user(request)
     pool = await get_pool()
     async with pool.acquire() as conn:
-        org_id = req.org_id or await conn.fetchval(
-            "SELECT id FROM organizations WHERE slug='default'"
-        )
+        org_id = await _effective_org_id(conn, user, req.org_id)
         rows = (
             await conn.fetch("SELECT key, value FROM app_config WHERE org_id=$1", org_id)
             if org_id
@@ -473,13 +497,13 @@ _FOLLOWUP_SYSTEM = (
 @app.post("/chat/followup", response_model=FollowUpResponse)
 @limiter.limit("60/minute")
 async def chat_followup(req: FollowUpRequest, request: Request):
-    await require_user(request)
-    if req.org_id:
-        pool = await get_pool()
-        async with pool.acquire() as conn:
-            rows = await conn.fetch("SELECT key, value FROM app_config WHERE org_id=$1", req.org_id)
-        if {r["key"]: r["value"] for r in rows}.get("feature_followup") == "false":
-            return FollowUpResponse(suggestions=[])
+    user = await require_user(request)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        org_id = await _effective_org_id(conn, user, req.org_id)
+        rows = await conn.fetch("SELECT key, value FROM app_config WHERE org_id=$1", org_id)
+    if {r["key"]: r["value"] for r in rows}.get("feature_followup") == "false":
+        return FollowUpResponse(suggestions=[])
     recent = req.messages[-6:]
     history = "\n".join(f"{m['role'].upper()}: {str(m.get('content', ''))[:400]}" for m in recent)
     prompt = (
@@ -580,22 +604,28 @@ async def get_session(session_id: str, request: Request):
 
 
 @app.post("/ingest/text", response_model=IngestResponse)
-async def ingest_text_endpoint(req: IngestTextRequest):
+async def ingest_text_endpoint(req: IngestTextRequest, request: Request):
+    org_id = await _authorize_ingest(request, req.org_id)
     try:
-        result = await ingest_text(text=req.text, title=req.title, source=req.source)
+        result = await ingest_text(text=req.text, title=req.title, source=req.source, org_id=org_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     return IngestResponse(**result)
 
 
 @app.post("/ingest/file", response_model=IngestResponse)
-async def ingest_file_endpoint(file: UploadFile = File(...)):
+async def ingest_file_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    org_id: int | None = Query(None),
+):
+    org_id = await _authorize_ingest(request, org_id)
     suffix = Path(file.filename or "upload").suffix or ".txt"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(await file.read())
         tmp_path = tmp.name
     try:
-        result = await ingest_file(tmp_path, title=file.filename)
+        result = await ingest_file(tmp_path, title=file.filename, org_id=org_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
@@ -769,13 +799,16 @@ async def get_doc_topics(request: Request, doc_id: int):
     Results are cached in documents.topics — keyword extraction runs when
     the column is NULL.  No LLM call is made from this endpoint.
     """
-    await require_user(request)
+    user = await require_user(request)
     pool = await get_pool()
 
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT id, title, topics FROM documents WHERE id=$1", doc_id)
+        row = await conn.fetchrow(
+            "SELECT id, title, topics, org_id FROM documents WHERE id=$1", doc_id
+        )
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
+    assert_org_access(user, row["org_id"])
 
     if row["topics"] is not None:
         raw = row["topics"] if isinstance(row["topics"], list) else json.loads(row["topics"])

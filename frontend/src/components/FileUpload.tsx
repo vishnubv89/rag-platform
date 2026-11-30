@@ -1,17 +1,19 @@
 import { useCallback, useState } from "react";
 import { useDropzone } from "react-dropzone";
 import { ingestFile } from "../api/client";
+import { useChatStore } from "../store/chatStore";
 
 export function FileUpload() {
   const [status, setStatus] = useState<"idle" | "uploading" | "done" | "error">("idle");
   const [result, setResult] = useState<string>("");
+  const orgId = useChatStore((s) => s.activeOrg?.id ?? null);
 
   const onDrop = useCallback(async (files: File[]) => {
     const file = files[0];
     if (!file) return;
     setStatus("uploading");
     try {
-      const res = await ingestFile(file);
+      const res = await ingestFile(file, orgId);
       setResult(`"${res.title}" ingested — ${res.chunks} chunks`);
       setStatus("done");
     } catch (e) {
@@ -19,7 +21,7 @@ export function FileUpload() {
       setStatus("error");
     }
     setTimeout(() => setStatus("idle"), 4000);
-  }, []);
+  }, [orgId]);
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
