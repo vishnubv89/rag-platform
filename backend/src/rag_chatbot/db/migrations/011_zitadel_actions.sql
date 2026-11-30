@@ -19,10 +19,5 @@ CREATE TABLE IF NOT EXISTS sso_user_roles (
 
 CREATE INDEX IF NOT EXISTS idx_sso_user_roles_org ON sso_user_roles(org_id);
 
--- Seed: make the first user of each org an admin by default
-INSERT INTO sso_user_roles (email, org_id, role) VALUES
-    ('alice@excel.com',  70, 'admin'),
-    ('carol@marvel.com', 71, 'admin'),
-    ('eve@prime.com',    72, 'admin'),
-    ('grace@wonder.com', 73, 'admin')
-ON CONFLICT (email) DO NOTHING;
+-- No seed rows: role overrides are deployment-specific and are managed
+-- through the admin UI / admin API.
